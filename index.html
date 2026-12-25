@@ -535,7 +535,7 @@ main{max-width:none;padding:8px 12px 12px;margin:0 auto;height:calc(100dvh - 35p
 <dt>Notes and grid</dt><dd>Click a staff to edit it. Click a pitch to write a note. The default score length, 4/16, writes a crotchet (quarter note) on a semiquaver (sixteenth-note) grid. The top number is the duration in cells; the bottom number sets the grid. Click within an existing note's span to split it on the grid. Use Triplets, Quintuplets or other subdivisions for different rhythmic grids. Shift temporarily uses triplets.</dd>
 <dt>Listen and edit</dt><dd>Hover to hear a pitch. New notes stay selected. Drag a notehead to move it directly and hear each pitch, or use Up/Down for pitch and Left/Right for time. Only selected notes move; a tie becomes a slur when its pitches differ. Ctrl+Shift+Up/Down changes pitch chromatically; Alt+Up/Down changes it by tuning steps. The wheel over a note changes pitch; Ctrl+wheel changes duration. Drag the handle below the score to resize selected notes.</dd>
 <dt>Chords</dt><dd>Add notes at the same beat to build a chord. Shift-click a chord note to select the chord. Drag straight up from a new note for ChordPaint: Ctrl for minor, Shift for diminished, Alt for augmented, Ctrl+Shift for sus4, Ctrl+Alt for sus2. Hold the chord for 750 ms, then drag right to lengthen it.</dd>
-<dt>Ties and slurs</dt><dd>Hold left-click on a new note and drag right. The open note follows your pointer. Right-click while still holding left to confirm another note, then keep dragging. Release left to finish. Matching pitches tie; different pitches slur (Alt for a slide). Select notes and press / or use the note menu to connect them. Right-click a connection to remove it.</dd>
+<dt>Ties and slurs</dt><dd>Hold left-click on a new note and drag right at the same pitch to extend its duration. Stop at a barline to write a whole note without an extra tie; drag past it to continue into the next bar. Right-click while still holding left to explicitly confirm another note, then keep dragging. Change pitch to make a slur (Alt for a slide). Release left to finish. Select notes and press / or use the note menu to connect them. Right-click a connection to remove it.</dd>
 <dt>Selection</dt><dd>Drag diagonally from blank space to select notes; Ctrl adds to the selection. Ctrl-drag selected notes to copy. Press S or F to flip stems. Delete removes selected notes; right-click an unselected ordinary note to delete it. Right-click a selection for more options.</dd>
 <dt>Shortcuts</dt><dd>Ctrl+Z undoes; Ctrl+Y redoes. Alt+Right/Left copies notes after/before the selection; Ctrl+Alt+Right/Left doubles/halves their length. Ctrl+Left/Right adds adjacent note onsets to the selection. Ctrl+Up/Down selects chord members.</dd>
 </dl>
@@ -5218,6 +5218,15 @@ function draftMarkup(entry,complete=false,hoverOnly=false){
         'font-weight="780" pointer-events="none" paint-order="stroke" stroke="#f0f6f3" stroke-width="2.2"');
   }
   const bar=barFor(cell),value=rhythmValue(n.len,bar,draft.mode);
+  if(!value&&!hoverOnly){
+    const pieces=divideSpan(n.on,n.len,bar,draft.mode);let ink='',previous=null;
+    for(const piece of pieces){
+      const fragment={...entry,draft:{...draft,chordHead:piece.on===n.on?draft.chordHead:null,n:{...n,on:piece.on,len:piece.val.ticks}}};
+      ink+=draftMarkup(fragment,complete,true);
+      const pt=draftPoint(fragment);if(previous)ink+=connectionInk(previous,pt,'tie',INK);previous=pt;
+    }
+    if(ink)return ink;
+  }
   const kind=value?(value.den===1?'whole':value.den===2?'open':'closed'):'closed';
   const bottom=row.staffBottom+row.ottava*7;
   const pitchY=row.roll?.at(draft.tuned)??y;
@@ -5285,7 +5294,7 @@ function drawDraft(g){
     }
     bySystem.set(sys,draw);
   }
-  if(open&&entries.length){
+  if(open&&entries.length&&!g.previewEndOnly){
     const last=entries.at(-1),a=draftPoint(last),sys=open.i,row=open.row;
     const cursor={x:open.pt.x,y:open.pt.y};
     if(row&&sys!==undefined&&layouts[sys]){
@@ -5553,7 +5562,55 @@ function setContinuousTieLength(entry,until){
   n.len=Math.max(1,Math.min(want,d.end)-n.on);
   return entry.at+n.len;
 }
-function buildTiePreview(g,e,point,force=false){
+function sustainDraftMode(entry){
+  const d=entry.draft;if(!d||d.n.nest)return;
+  const b=barFor(entry.origin.cell),n=d.n;
+  // When a duration landed on a conventional value, use the conventional
+  // head even if the entry grid was a triplet or quintuplet subdivision.
+  const exact=rhythmValue(n.len,b,'binary');
+  if(exact&&!exact.actual&&n.on%(W/64)===0)d.mode='binary';
+}
+function sameSustainPitch(source,point,pitch){
+  const a=entryPitch(source),st=source.origin.row.st,target=point?.row?.st??st;
+  return Math.abs(Math.log2(hzAt(a.p,st.edo)*instrumentRatio(st)/(hzAt(pitch.p,target.edo)*instrumentRatio(target))))<1e-9;
+}
+function buildSustainPreview(g,e,source,target){
+  // The right edge of a duration is exclusive: ending exactly at a barline
+  // must not manufacture a continuation in the next measure.
+  let limit=model.offsets.at(-1);
+  if(project.closed)target=Math.min(target,limit);
+  if(target<=source.at)return false;
+  if(target>limit){
+    const extra=Math.floor((target-1-limit)/barTicks(project.bars.at(-1)));
+    if(!provisionalBar(g,project.bars.length+extra))return false;
+    refreshTieOrigins(g.chain);source=g.chain.at(-1);
+  }else if(source.draft?.bi>=project.bars.length){
+    if(!provisionalBar(g,source.draft.bi))return false;
+    refreshTieOrigins(g.chain);source=g.chain.at(-1);
+  }
+  const preview=g.chain.slice(0,-1);let current=copyTieEntry(source);
+  preview.push(current);
+  for(let count=0;count<2000;count++){
+    const d=current.draft,n=d.n,b=barFor(current.origin.cell);
+    const end=barTicks(b),barOffset=current.at-n.on;
+    // Do not swallow a written re-attack of this pitch. An explicit
+    // right-click can still connect to an existing note deliberately.
+    const collision=b.notes.filter(q=>q.s===n.s&&q.on>n.on&&Math.abs(Math.log2((model.byNote.get(q.id)?.hz??hzAt(q.p,current.origin.row.st.edo)*instrumentRatio(current.origin.row.st))/ (hzAt(d.tuned,current.origin.row.st.edo)*instrumentRatio(current.origin.row.st))))<1e-9).sort((a,b)=>a.on-b.on)[0];
+    const finish=Math.min(target,barOffset+end,collision?barOffset+collision.on:Infinity);
+    const until=setContinuousTieLength(current,finish);
+    sustainDraftMode(current);
+    if(until>=target||until<barOffset+end||collision){
+      g.previewEntries=preview;g.pendingActive=true;g.previewEndOnly=true;g.previewEnd=until;return true;
+    }
+    const old=entryPitch(current),nextStaff=model.staffAt(Math.min(project.bars.length-1,barAt(until,model.offsets)),n.s);
+    const pitch=nextStaff.edo===current.origin.row.st.edo?old:{p:stepAt(hzAt(old.p,current.origin.row.st.edo),nextStaff.edo),degree:old.degree};
+    const next=chainTarget(current,e,pitch,until);
+    if(!next?.draft){g.previewEntries=preview;g.pendingActive=true;g.previewEndOnly=true;g.previewEnd=until;return true;}
+    preview.push(linkDraft(current,next,false));current=next;
+  }
+  return false;
+}
+function buildTiePreview(g,e,point,force=false,explicit=false){
   if(!g.chain.length)return false;
   let source=g.chain.at(-1);
   let pitch=point?.pitch??entryPitch(source);
@@ -5563,10 +5620,15 @@ function buildTiePreview(g,e,point,force=false){
   if(point&&!force){
     const bar=barFor(point.cell),input=entryLength(point.row,bar,e),offset=model.offsets[point.cell.bi]??model.offsets.at(-1);
     const time=clip(point.cell.from(point.pt.x),0,barTicks(bar));
-    const on=point.row.fullRoll?rollCellStart(time,barTicks(bar),input.unit):Math.round(time/input.unit)*input.unit;
-    target=offset+clip(on,0,barTicks(bar));
+    const span=barTicks(bar),samePitch=source.draft&&!force&&!explicit&&!e.altKey&&sameSustainPitch(source,point,pitch);
+    const on=samePitch?(span-time<=input.unit/2?span:Math.round(time/input.unit)*input.unit):point.row.fullRoll?rollCellStart(time,span,input.unit):Math.round(time/input.unit)*input.unit;
+    target=offset+clip(on,0,span);
     // Never silently rewind explicitly confirmed links.
     if(target<source.at+Math.min(sourceUnit,sourceNote.len))return false;
+  }
+  g.previewEndOnly=false;g.previewEnd=null;
+  if(source.draft&&point&&!force&&!explicit&&!e.altKey&&sameSustainPitch(source,point,pitch)){
+    return buildSustainPreview(g,e,source,target);
   }
   const limit=model.offsets.at(-1);
   if(target>=limit){
@@ -5600,15 +5662,15 @@ function buildTiePreview(g,e,point,force=false){
   }
   return false;
 }
-function liveTieCursor(g,e,point,force=false){
+function liveTieCursor(g,e,point,force=false,explicit=false){
   const last=g.chain.at(-1),p=tieCursorPoint(g,point,e);
   if(!p&&!force)return false;
   if(p)g.openCursor=p;
   else if(last)g.openCursor={...last.origin,pt:draftPoint(last),pitch:entryPitch(last)};
   const previous=g.previewEntries?.at(-1);
   const was=previous&&entryPitch(previous).p;
-  const valid=buildTiePreview(g,e,p,force);
-  if(!valid){g.previewEntries=null;g.pendingActive=false;}
+  const valid=buildTiePreview(g,e,p,force,explicit);
+  if(!valid){g.previewEntries=null;g.pendingActive=false;g.previewEndOnly=false;g.previewEnd=null;}
   else if(was!==entryPitch(g.previewEntries.at(-1)).p)auditionDraft(g.previewEntries.at(-1));
   drawDraft(g);return valid;
 }
@@ -5619,13 +5681,13 @@ function confirmTieCursor(g,e){
   const point=eventPos(e,g.chain.at(-1).origin.node);
   // A right click at a resting cursor uses the next legal endpoint;
   // otherwise it confirms the exact visible candidate, never a hidden note.
-  if(!g.pendingActive){
-    const stationary=!g.travel||g.confirmedLinks&&Math.hypot(e.clientX-g.confirmX,e.clientY-g.confirmY)<3;
-    if(!liveTieCursor(g,e,point,Boolean(stationary))){say('Move to a valid later note position before confirming.');return false;}
+  if(!g.pendingActive||g.previewEndOnly){
+    const stationary=!g.previewEndOnly&&(!g.travel||g.confirmedLinks&&Math.hypot(e.clientX-g.confirmX,e.clientY-g.confirmY)<3);
+    if(!liveTieCursor(g,e,point,Boolean(stationary),true)){say('Move to a valid later note position before confirming.');return false;}
   }
   if(!g.previewEntries?.length)return false;
   g.chain=g.previewEntries;g.draft=g.chain[0].draft;
-  g.previewEntries=null;g.pendingActive=false;g.confirmedLinks=(g.confirmedLinks??0)+1;
+  g.previewEntries=null;g.pendingActive=false;g.previewEndOnly=false;g.previewEnd=null;g.confirmedLinks=(g.confirmedLinks??0)+1;
   const last=g.chain.at(-1);
   g.confirmX=e.clientX;g.confirmY=e.clientY;
   g.openCursor=tieCursorPoint(g,eventPos(e,last.origin.node),e)??{...last.origin,pt:draftPoint(last),pitch:entryPitch(last)};
@@ -5694,12 +5756,16 @@ function commitDuration(edits){
         // Only the final kept segment may change. Earlier, explicit ties
         // within a measure can still be engraved the way they were written.
         const newLength=r.next&&r.next.at<end?r.n.len:length;
-        if(newLength!==r.n.len)resizeWrittenNote(r.n,newLength,mode);
+        if(newLength!==r.n.len){
+          const exact=rhythmValue(newLength,p.bars[r.bi],'binary');
+          resizeWrittenNote(r.n,newLength,exact&&!exact.actual&&!r.n.nest&&r.n.on%(W/64)===0?'binary':mode);
+        }
       }
       for(let at=offsets[last.bi+1];at<end;){
         const bi=barAt(at,offsets),length=Math.min(end,offsets[bi+1])-at;
+        const ordinary=rhythmValue(length,p.bars[bi],'binary');
         const n={id:p.next++,s:root.n.s,p:root.n.p,hint:root.n.hint,v:root.n.v,
-          vel:root.n.vel,on:at-offsets[bi],len:length,...(mode==='binary'?{}:{r:mode})};
+          vel:root.n.vel,on:at-offsets[bi],len:length,...(mode==='binary'||ordinary&&!ordinary.actual?{}:{r:mode})};
         p.bars[bi].notes.push(n);kept.push(n);at+=length;
       }
       for(const [i,n] of kept.entries()){
@@ -6543,12 +6609,14 @@ function dragDuration(g,e){
   const beyond=x-(cell.x+cell.w);
   if(cell===cells.at(-1)&&beyond>0)time+=beyond/cell.w*span;
   const mode=durationMode(e,r.n);
-  const steps=Math.round((time-r.until)/editGridUnit(project.bars[r.bi],mode));
-  g.to=durationEdit(r,steps,mode);
+  const unit=editGridUnit(project.bars[r.bi],mode),steps=Math.round((time-r.until)/unit);
+  const boundary=[model.offsets[cell.bi],model.offsets[cell.bi]+span].find(t=>Math.abs(t-time)<=unit/2);
+  g.to=durationEdit(r,steps,mode,boundary!==undefined?boundary-(r.root??r).at:null);
   const delta=g.to.len-(g.to.last.until-g.to.root.at);
   const ids=g.selection?.length?g.selection:[r.n.id];
   g.edits=ids.map(id=>model.byNote.get(id)).filter(Boolean).map(note=>{
     const noteMode=durationMode(e,note.n),unit=editGridUnit(project.bars[note.bi],noteMode);
+    if(note.n.id===r.n.id)return g.to;
     return durationEdit(note,Math.round(delta/unit),noteMode);
   });
   eraseGesture();
